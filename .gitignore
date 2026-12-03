@@ -12,3 +12,6 @@ dependency-reduced-pom.xml
 .idea/
 *.iml
 .vscode/
+
+# Node launcher
+node_modules/
