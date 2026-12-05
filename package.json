@@ -1,0 +1,18 @@
+{
+  "name": "store-management",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Launcher scripts for the store server and the Swing client",
+  "type": "module",
+  "engines": {
+    "node": ">=18"
+  },
+  "scripts": {
+    "dev": "node scripts/dev.mjs dev",
+    "server": "node scripts/dev.mjs server",
+    "client": "node scripts/dev.mjs client",
+    "build": "node scripts/dev.mjs build",
+    "test": "node scripts/dev.mjs test",
+    "reset-data": "node scripts/dev.mjs reset-data"
+  }
+}
