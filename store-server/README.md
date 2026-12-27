@@ -1,7 +1,8 @@
 # Clothing Store Network – Server
 
 Pure-Java TCP server: concurrent clients, single-session login, role/branch access control, live sync,
-polymorphic customer pricing, sales reports (.txt export), inter-branch chat with a queue, audit logging.
+polymorphic customer pricing, sales reports (.txt export), pairing employees for direct inter-branch chats with a
+queue, login lockout, audit logging.
 
 ## Build & run
 
@@ -97,6 +98,7 @@ net (sockets, sessions, dispatch) -> controller (thin, per route group) -> servi
 | Live sync | Observer / pub-sub | `EventBus` → user / branch / all scopes |
 | Chat queue & reception | Observer + Command + Mediator + State | `ChatQueueManager`, `ChatRequest`, `ChatSession`, `AvailabilityStatus` |
 | Single login | Atomic `putIfAbsent` | `SessionManager` |
+| Failed-login limit | Counter per username and per address | `LoginThrottle`, used by `AuthService` |
 | Wiring | Composition root (no static singletons) | `ServerContext` |
 
 ### Employees
@@ -114,9 +116,32 @@ The ID number must pass the Israeli check digit and be unique; the server assign
 ### Customers
 Each customer in JSON carries `type` and `track` (a description of that type's purchasing track).
 
+### Login protection
+- **Failed logins:** 5 wrong passwords for a username within 15 minutes lock that username for 5 minutes, even for the
+  right password; 20 failures from one address lock the address. Either way the answer is `TOO_MANY_ATTEMPTS`, and the
+  attempt is logged as `LOGIN_REJECTED`. Unknown usernames behave the same, so a lock does not reveal who exists.
+- **Expired password:** login succeeds with `passwordExpired: true`, but until the password is changed every route except
+  `PASSWORD_CHANGE` and `LOGOUT` answers `PASSWORD_EXPIRED`, and no branch or customer updates are pushed.
+
 ### Chat flow
-1. `CHAT_REQUEST {targetBranchId}` → connected right away if someone there is free, otherwise `QUEUED` (FIFO per branch, persisted in `data/pending_chats.json`).
-2. When an employee of that branch becomes free (logs in / ends a chat) they get `CHAT_PENDING_REQUEST`.
-3. `CHAT_ACCEPT {requestId}` starts the chat (`CHAT_STARTED` to both), or `CHAT_DECLINE` passes it to a colleague.
-4. Shift managers can `CHAT_LIST_ACTIVE` and `CHAT_JOIN` any chat.
-5. `CHAT_LEAVE {sessionId, saveTranscript}` – metadata is always logged; the transcript only when requested.
+The server introduces employees to each other and knows who is free or busy. **Messages go directly from client to
+client and never pass through the server** – there is no route for them.
+
+1. After login each client opens a port of its own and reports it with `CHAT_ONLINE {port}`. From then on the employee
+   counts as free. Everyone gets `CHAT_PRESENCE`: who is online, and who of them is busy (`IN_CHAT`).
+2. `CHAT_REQUEST {targetBranchId}` → connected right away if someone there is free, otherwise `QUEUED` (FIFO per branch,
+   persisted in `data/pending_chats.json`). The branch sees its waiting requests in `CHAT_WAITING_LIST`.
+3. When an employee of that branch becomes free (logs in / ends a chat) they are told who tried to reach them:
+   `CHAT_PENDING_REQUEST` for the oldest request that can be answered now, which is reserved for them, and
+   `CHAT_MISSED_REQUESTS` for the others.
+4. `CHAT_ACCEPT {requestId}` calls back and starts the chat; `CHAT_DECLINE` passes a reserved request to a colleague. If
+   the requester is offline or busy the answer is `CONFLICT` and the request is kept.
+5. `CHAT_STARTED` gives each side the other's address, port and a secret for that pair (`ChatPeer`). One side connects
+   and presents the secret; the other one checks it.
+6. Shift managers can `CHAT_LIST_ACTIVE` and `CHAT_JOIN` any chat. `CHAT_PARTICIPANT_JOINED` introduces the manager to
+   everyone in it, and the manager's client connects directly to each of them.
+7. `CHAT_LEAVE {sessionId, messageCount, transcript?}` – the chat's details are always logged. The conversation is sent
+   only when the leaver chooses to save it, and is written to `logs/chats/<session>.txt` when the chat ends.
+
+The line format between clients is described in the client's
+[`PeerMessage`](../store-client/src/main/java/com/store/client/peer/PeerMessage.java).
