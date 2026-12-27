@@ -33,6 +33,19 @@ class LoginMessagesTest {
     }
 
     @Test
+    void aLockedLoginSaysWhenToTryAgain() {
+        assertEquals("Too many failed login attempts. Try again in 5 minutes.",
+                LoginFrame.messageFor(new ServerException(ErrorCode.TOO_MANY_ATTEMPTS,
+                        "Too many failed login attempts. Try again in 5 minutes.")));
+    }
+
+    @Test
+    void anExpiredPasswordPointsToTheButtonThatFixesIt() {
+        String m = Ui.messageOf(new ServerException(ErrorCode.PASSWORD_EXPIRED, "raw"));
+        assertTrue(m.contains("Change password"), m);
+    }
+
+    @Test
     void asyncWrappersAreUnwrapped() {
         Throwable wrapped = new CompletionException(new ServerException(ErrorCode.CONFLICT, "Taken"));
         assertEquals("Taken", Ui.messageOf(wrapped));

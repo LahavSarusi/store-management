@@ -1,5 +1,6 @@
 package com.store.client.ui;
 
+import com.store.client.dto.ErrorCode;
 import com.store.client.net.ServerException;
 
 import javax.swing.BorderFactory;
@@ -47,7 +48,9 @@ public final class Ui {
     public static String messageOf(Throwable error) {
         Throwable t = Async.unwrap(error);
         if (t instanceof ServerException se) {
-            return se.getMessage();
+            return se.is(ErrorCode.PASSWORD_EXPIRED)
+                    ? "Your password has expired. Use the \"Change password\" button at the top of the window to continue."
+                    : se.getMessage();
         }
         return t.getMessage() != null ? t.getMessage() : t.toString();
     }

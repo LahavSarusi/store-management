@@ -1,5 +1,6 @@
 package com.store.server.net;
 
+import com.store.server.model.Employee;
 import com.store.server.protocol.DomainException;
 import com.store.server.protocol.ErrorCode;
 import com.store.server.protocol.Request;
@@ -8,23 +9,33 @@ import com.store.server.protocol.Response;
 import com.store.server.service.AuthorizationService;
 
 import java.util.EnumMap;
+import java.util.EnumSet;
 import java.util.Map;
+import java.util.Set;
+import java.util.function.Predicate;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 
 /**
- * Routes each request to its {@link RequestHandler} (Command pattern) after the authentication and
- * role checks, and converts exceptions into error responses so a handler can never kill the connection.
+ * Routes each request to its {@link RequestHandler} (Command pattern) after the authentication, password-expiry
+ * and role checks, and converts exceptions into error responses so a handler can never kill the connection.
  */
 public final class RequestDispatcher {
 
     private static final Logger LOG = Logger.getLogger(RequestDispatcher.class.getName());
 
+    /** All that a user with an expired password may still do. */
+    private static final Set<RequestType> ALLOWED_WHEN_EXPIRED =
+            EnumSet.of(RequestType.PASSWORD_CHANGE, RequestType.LOGOUT);
+
     private final Map<RequestType, RequestHandler> handlers = new EnumMap<>(RequestType.class);
     private final AuthorizationService authorization;
+    private final Predicate<Employee> passwordExpired;
 
-    public RequestDispatcher(AuthorizationService authorization) {
+    /** @param passwordExpired asked on every request, so changing the password lifts the block at once */
+    public RequestDispatcher(AuthorizationService authorization, Predicate<Employee> passwordExpired) {
         this.authorization = authorization;
+        this.passwordExpired = passwordExpired;
     }
 
     public RequestDispatcher register(RequestType type, RequestHandler handler) {
@@ -43,6 +54,10 @@ public final class RequestDispatcher {
         }
         if (type != RequestType.LOGIN && client.employee().isEmpty()) {
             return Response.error(id, ErrorCode.UNAUTHENTICATED, "Please log in first");
+        }
+        if (!ALLOWED_WHEN_EXPIRED.contains(type) && client.employee().filter(passwordExpired).isPresent()) {
+            return Response.error(id, ErrorCode.PASSWORD_EXPIRED,
+                    "Your password has expired. Change it to continue.");
         }
         if (!authorization.isAllowed(client.employee().orElse(null), type)) {
             return Response.error(id, ErrorCode.FORBIDDEN, "Your role is not allowed to do this");

@@ -55,9 +55,11 @@ public class AuthController implements Controller {
         LoginRequest body = body(req, LoginRequest.class);
         Employee e;
         try {
-            e = auth.authenticate(body.username(), body.password());
+            e = auth.authenticate(body.username(), body.password(), client.remoteHost());
         } catch (DomainException ex) {
-            logger.log(ActionType.LOGIN_REJECTED, body.username(), "bad credentials");
+            logger.log(ActionType.LOGIN_REJECTED, body.username(),
+                    (ex.code() == ErrorCode.TOO_MANY_ATTEMPTS ? "too many failed attempts" : "bad credentials")
+                            + " from " + client.remoteHost());
             throw ex;
         }
         if (!client.login(e)) {

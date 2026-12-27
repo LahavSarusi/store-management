@@ -141,6 +141,11 @@ public final class ClientHandler implements Runnable, ClientConnection {
         return Optional.ofNullable(employee);
     }
 
+    /** The client's IP address as seen by the server. */
+    public String remoteHost() {
+        return socket.getInetAddress().getHostAddress();
+    }
+
     /** For handlers of routes the dispatcher already guarded with "must be logged in". */
     public Employee requireEmployee() {
         Employee e = employee;

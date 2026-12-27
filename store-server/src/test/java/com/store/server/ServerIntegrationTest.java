@@ -9,7 +9,9 @@ import com.store.server.protocol.Request;
 import com.store.server.protocol.RequestType;
 import com.store.server.protocol.dto.Dtos.ChatRequestIdRequest;
 import com.store.server.protocol.dto.Dtos.ChatTargetRequest;
+import com.store.server.protocol.dto.Dtos.CustomerRequest;
 import com.store.server.protocol.dto.Dtos.LoginRequest;
+import com.store.server.protocol.dto.Dtos.PasswordChangeRequest;
 import com.store.server.protocol.dto.Dtos.RestockRequest;
 import com.store.server.protocol.dto.Dtos.SaleLineRequest;
 import com.store.server.protocol.dto.Dtos.SaleRequest;
@@ -144,6 +146,63 @@ class ServerIntegrationTest {
         JsonObject accepted = hfa.call(RequestType.CHAT_ACCEPT, new ChatRequestIdRequest(requestId));
         assertEquals("OK", accepted.get("status").getAsString(), accepted.toString());
         assertNotNull(tlv.awaitEvent(EventType.CHAT_STARTED));
+    }
+
+    @Test
+    void anExpiredPasswordBlocksEverythingUntilItIsChanged() throws Exception {
+        TestClient admin = connect();
+        ok(admin.call(RequestType.LOGIN, new LoginRequest("admin", DataSeeder.ADMIN_PASSWORD)));
+        TestClient cashier = loggedIn("hfa.cashier");
+        expirePassword("tlv.cashier");
+
+        TestClient c = connect();
+        JsonObject login = ok(c.call(RequestType.LOGIN, new LoginRequest("tlv.cashier", DataSeeder.STAFF_PASSWORD)));
+        assertTrue(login.getAsJsonObject("payload").get("passwordExpired").getAsBoolean());
+
+        for (RequestType type : RequestType.values()) {
+            if (type != RequestType.PASSWORD_CHANGE && type != RequestType.LOGOUT) {
+                assertEquals("PASSWORD_EXPIRED", errorCode(c.call(type, null)), type.name());
+            }
+        }
+        // Customer data is not pushed either.
+        ok(cashier.call(RequestType.CUSTOMER_UPDATE, new CustomerRequest("314159260", null, "0521234567", null)));
+        cashier.awaitEvent(EventType.CUSTOMER_UPDATED);
+        assertFalse(c.receivedEvent(EventType.CUSTOMER_UPDATED, 200));
+
+        ok(c.call(RequestType.PASSWORD_CHANGE, new PasswordChangeRequest(DataSeeder.STAFF_PASSWORD, "Fresh1234")));
+        ok(c.call(RequestType.INVENTORY_LIST, null));
+    }
+
+    @Test
+    void anExpiredPasswordStillAllowsLoggingOut() throws Exception {
+        expirePassword("tlv.cashier");
+        TestClient c = loggedIn("tlv.cashier");
+        ok(c.call(RequestType.LOGOUT, null));
+        assertFalse(context.sessions().isOnline("tlv.cashier"));
+    }
+
+    @Test
+    void repeatedWrongPasswordsLockTheLoginEvenForTheRightPassword() throws Exception {
+        TestClient c = connect();
+        for (int i = 0; i < 5; i++) {
+            assertEquals("INVALID_CREDENTIALS",
+                    errorCode(c.call(RequestType.LOGIN, new LoginRequest("tlv.cashier", "guess" + i))));
+        }
+        TestClient other = connect();
+        assertEquals("TOO_MANY_ATTEMPTS", errorCode(other.call(RequestType.LOGIN,
+                new LoginRequest("TLV.cashier", DataSeeder.STAFF_PASSWORD))), "a new connection does not help");
+        loggedIn("tlv.sales");   // other users are not affected
+    }
+
+    /** Moves the last password change of a user a year back. */
+    private void expirePassword(String username) {
+        context.employees().findByUsername(username).orElseThrow()
+                .setPasswordChangedAt(System.currentTimeMillis() - 365L * 86_400_000);
+    }
+
+    private static JsonObject ok(JsonObject response) {
+        assertEquals("OK", response.get("status").getAsString(), response.toString());
+        return response;
     }
 
     private static String errorCode(JsonObject response) {
