@@ -2,11 +2,11 @@ package com.store.server.net;
 
 import com.store.server.protocol.EventType;
 import com.store.server.protocol.ServerEvent;
+import com.store.server.protocol.dto.Dtos.ForcedLogout;
 
 import java.util.Collection;
 import java.util.List;
 import java.util.Locale;
-import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
@@ -51,7 +51,7 @@ public final class SessionManager {
     }
 
     private static void kick(ClientConnection c, String reason) {
-        c.send(ServerEvent.of(EventType.FORCED_LOGOUT, Map.of("reason", reason)));
+        c.send(ServerEvent.of(EventType.FORCED_LOGOUT, new ForcedLogout(reason)));
         c.close();
     }
 

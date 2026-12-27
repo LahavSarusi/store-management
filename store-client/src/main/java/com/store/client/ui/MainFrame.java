@@ -39,6 +39,8 @@ public final class MainFrame extends JFrame {
     private final String host;
     private final int port;
     private final ServerApi api;
+    /** The chat tab, or null when the user has none. */
+    private ChatPanel chat;
     private boolean ended;
 
     public MainFrame(String host, int port, ServerApi api, ClientEventBus bus, Session session) {
@@ -87,13 +89,13 @@ public final class MainFrame extends JFrame {
         bus.start();
     }
 
-    private static JComponent create(Screen screen, ServerApi api, ClientEventBus bus, Session session) {
+    private JComponent create(Screen screen, ServerApi api, ClientEventBus bus, Session session) {
         return switch (screen) {
             case INVENTORY -> new InventoryPanel(api, bus, session);
             case SELL -> new SalePanel(api, bus, session);
             case CUSTOMERS -> new CustomersPanel(api, bus, session);
             case REPORTS -> new ReportsPanel(api, session);
-            case CHAT -> new ChatPanel(api, bus, session);
+            case CHAT -> chat = new ChatPanel(api, bus, session, host);
             case EMPLOYEES -> new EmployeesPanel(api);
             case PASSWORD_POLICY -> new PasswordPolicyPanel(api);
             case LOGS -> new LogsPanel(api);
@@ -101,7 +103,7 @@ public final class MainFrame extends JFrame {
     }
 
     private void logout() {
-        if (!Ui.confirm(this, "Log out?")) {
+        if (!Ui.confirm(this, "Log out?") || !leaveChat()) {
             return;
         }
         ended = true;
@@ -113,11 +115,19 @@ public final class MainFrame extends JFrame {
     }
 
     private void exit() {
+        if (!leaveChat()) {
+            return;
+        }
         ended = true;
         api.logout().orTimeout(2, TimeUnit.SECONDS).whenComplete((v, e) -> {
             api.connection().close();
             System.exit(0);
         });
+    }
+
+    /** @return false when the user is in a chat and decided to stay */
+    private boolean leaveChat() {
+        return chat == null || chat.leaveBeforeLogout();
     }
 
     /** Ends the session after the server closed it, with an explanation, and shows the login screen again. */
@@ -126,6 +136,9 @@ public final class MainFrame extends JFrame {
             return;
         }
         ended = true;
+        if (chat != null) {
+            chat.close();
+        }
         api.connection().close();
         dispose();
         JOptionPane.showMessageDialog(null, message, "Logged out", JOptionPane.WARNING_MESSAGE);

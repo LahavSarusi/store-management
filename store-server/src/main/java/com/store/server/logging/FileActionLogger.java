@@ -71,7 +71,7 @@ public class FileActionLogger implements ActionLogger, AutoCloseable {
                 + " participants=" + m.participants()
                 + " started=" + format(m.startedAt())
                 + " ended=" + format(m.endedAt())
-                + " messages=" + m.messageCount()
+                + " messages=" + (m.messageCount() == ChatMetadata.UNKNOWN_COUNT ? "unknown" : m.messageCount())
                 + " transcriptSaved=" + (transcript != null));
         if (transcript != null) {
             Path file = chatsDir.resolve(m.sessionId() + ".txt");

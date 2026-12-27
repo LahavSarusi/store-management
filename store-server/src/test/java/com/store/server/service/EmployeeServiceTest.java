@@ -97,11 +97,11 @@ class EmployeeServiceTest {
     @Test
     void createdEmployeeCanAuthenticate() {
         service.create("admin", req("Dana.K", "Strong123", Role.CASHIER, "TLV"));
-        Employee e = auth.authenticate("dana.k", "Strong123");
+        Employee e = auth.authenticate("dana.k", "Strong123", "127.0.0.1");
         assertEquals(Role.CASHIER, e.getRole());
         assertEquals("TLV", e.getBranchId());
-        assertThrows(DomainException.class, () -> auth.authenticate("dana.k", "wrong"));
-        assertThrows(DomainException.class, () -> auth.authenticate("nobody", "Strong123"));
+        assertThrows(DomainException.class, () -> auth.authenticate("dana.k", "wrong", "127.0.0.1"));
+        assertThrows(DomainException.class, () -> auth.authenticate("nobody", "Strong123", "127.0.0.1"));
     }
 
     @Test
@@ -147,7 +147,7 @@ class EmployeeServiceTest {
         Employee e = employeeDao.findByUsername("user1").orElseThrow();
         assertThrows(DomainException.class, () -> service.changePassword(e, "wrong", "Better456"));
         service.changePassword(e, "Strong123", "Better456");
-        assertNotNull(auth.authenticate("user1", "Better456"));
+        assertNotNull(auth.authenticate("user1", "Better456", "127.0.0.1"));
     }
 
     @Test
@@ -163,6 +163,6 @@ class EmployeeServiceTest {
         Employee stored = employeeDao.findByUsername("user1").orElseThrow();
         assertEquals("Full Name", stored.getFullName());
         assertEquals(Role.CASHIER, stored.getRole());
-        assertDoesNotThrow(() -> auth.authenticate("user1", "Strong123"));
+        assertDoesNotThrow(() -> auth.authenticate("user1", "Strong123", "127.0.0.1"));
     }
 }

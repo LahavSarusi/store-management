@@ -108,9 +108,11 @@ public final class Dtos {
 
     public record ChatSessionRequest(String sessionId) { }
 
-    public record ChatSendRequest(String sessionId, String text) { }
+    /** This client is ready for chats: it accepts direct connections from other clients on {@code port}. */
+    public record ChatOnlineRequest(int port) { }
 
-    public record ChatLeaveRequest(String sessionId, boolean saveTranscript) { }
+    /** {@code transcript} is this client's copy of the conversation when the user saves it, otherwise null. */
+    public record ChatLeaveRequest(String sessionId, int messageCount, List<ChatMessage> transcript) { }
 
     /** CHAT_REQUEST response: connected right away, or waiting in the target branch's queue. */
     public record ChatRequestResult(Status status, String sessionId, String requestId, int position) {
@@ -120,18 +122,40 @@ public final class Dtos {
     /** CHAT_ACCEPT response. */
     public record ChatSessionRef(String sessionId) { }
 
-    public record ChatMessage(String sessionId, String from, String text, long timestamp) { }
+    /** One line of a conversation. The server sees it only as part of a saved transcript. */
+    public record ChatMessage(String from, String text, long timestamp) { }
 
-    public record ChatSummary(String sessionId, List<String> participants, long startedAt, int messageCount) { }
+    public record ChatSummary(String sessionId, List<String> participants, long startedAt) { }
 
-    /** CHAT_PENDING_REQUEST event payload. */
+    /**
+     * How to reach another participant directly. {@code key} is a secret known only to the two of them;
+     * {@code connect} is true on the side that opens the connection.
+     */
+    public record ChatPeer(String username, String host, int port, String key, boolean connect) { }
+
+    /** CHAT_PENDING_REQUEST event payload: this attempt is reserved for this user to call back. */
     public record ChatPending(String requestId, String from, String fromBranch, long requestedAt) { }
 
-    /** CHAT_STARTED event payload. */
-    public record ChatStarted(String sessionId, List<String> participants) { }
+    /** An unanswered attempt to reach a branch. {@code offeredTo} is the employee it is reserved for, if any. */
+    public record WaitingRequest(String requestId, String from, String fromBranch, long requestedAt,
+                                 AvailabilityStatus requesterStatus, String offeredTo) { }
 
-    /** CHAT_PARTICIPANT_JOINED / CHAT_PARTICIPANT_LEFT event payload. */
-    public record ChatParticipant(String sessionId, String user, List<String> participants) { }
+    /** CHAT_WAITING_LIST and CHAT_MISSED_REQUESTS event payload. */
+    public record ChatWaitingList(List<WaitingRequest> requests) { }
+
+    public record EmployeePresence(String username, String fullName, String branchId, AvailabilityStatus status) { }
+
+    /** CHAT_PRESENCE event payload: everyone who can chat right now, and who of them is busy. */
+    public record ChatPresence(List<EmployeePresence> employees) { }
+
+    /** CHAT_STARTED event payload. */
+    public record ChatStarted(String sessionId, List<String> participants, List<ChatPeer> peers) { }
+
+    /**
+     * CHAT_PARTICIPANT_JOINED / CHAT_PARTICIPANT_LEFT event payload. On a join, {@code peers} holds the newcomer
+     * for those already in the chat, and everyone else for the newcomer.
+     */
+    public record ChatParticipant(String sessionId, String user, List<String> participants, List<ChatPeer> peers) { }
 
     /** CHAT_ENDED event payload. */
     public record ChatEnded(String sessionId) { }

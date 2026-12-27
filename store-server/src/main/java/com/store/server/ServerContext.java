@@ -61,9 +61,8 @@ public final class ServerContext implements SessionLifecycle, AutoCloseable {
 
     private final FileActionLogger logger;
     private final SessionManager sessions = new SessionManager();
-    private final EventBus bus = new SessionEventBus(sessions);
     private final ChatQueueManager chat;
-    private final RequestDispatcher dispatcher = new RequestDispatcher(new AuthorizationService());
+    private final RequestDispatcher dispatcher;
 
     public ServerContext(Path baseDir) {
         Path data = baseDir.resolve("data");
@@ -75,9 +74,11 @@ public final class ServerContext implements SessionLifecycle, AutoCloseable {
         JsonConfigDao configDao = new JsonConfigDao(data.resolve("config.json"));
 
         logger = new FileActionLogger(baseDir.resolve("logs"));
+        PasswordPolicyService policy = new PasswordPolicyService(configDao, logger);
+        EventBus bus = new SessionEventBus(sessions, policy::isExpired);
+        dispatcher = new RequestDispatcher(new AuthorizationService(), policy::isExpired);
         chat = new ChatQueueManager(bus, new JsonPendingChatDao(data.resolve("pending_chats.json")), logger);
 
-        PasswordPolicyService policy = new PasswordPolicyService(configDao, logger);
         EmployeeService employees = new EmployeeService(employeeDao, branchDao, policy, sessions, logger);
         CustomerService customers = new CustomerService(customerDao, bus, logger);
         InventoryService inventory = new InventoryService(inventoryDao, bus, logger);
@@ -108,11 +109,6 @@ public final class ServerContext implements SessionLifecycle, AutoCloseable {
     // ---------------------------------------------------------------- SessionLifecycle
 
     @Override
-    public void onLogin(Employee employee) {
-        chat.onLogin(employee);
-    }
-
-    @Override
     public void onLogout(Employee employee, String reason) {
         chat.onDisconnect(employee);
         logger.log(ActionType.LOGOUT, employee.getUsername(), reason);
@@ -124,6 +120,10 @@ public final class ServerContext implements SessionLifecycle, AutoCloseable {
 
     public ChatQueueManager chat() {
         return chat;
+    }
+
+    EmployeeDao employees() {
+        return employeeDao;
     }
 
     @Override
