@@ -2,14 +2,20 @@ package com.store.server;
 
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
+import com.store.server.chat.ChatMessage;
+import com.store.server.logging.ActionType;
 import com.store.server.net.StoreServer;
 import com.store.server.protocol.EventType;
 import com.store.server.protocol.JsonCodec;
 import com.store.server.protocol.Request;
 import com.store.server.protocol.RequestType;
+import com.store.server.protocol.dto.Dtos.ChatLeaveRequest;
+import com.store.server.protocol.dto.Dtos.ChatOnlineRequest;
 import com.store.server.protocol.dto.Dtos.ChatRequestIdRequest;
+import com.store.server.protocol.dto.Dtos.ChatSessionRequest;
 import com.store.server.protocol.dto.Dtos.ChatTargetRequest;
 import com.store.server.protocol.dto.Dtos.CustomerRequest;
+import com.store.server.protocol.dto.Dtos.LogQueryRequest;
 import com.store.server.protocol.dto.Dtos.LoginRequest;
 import com.store.server.protocol.dto.Dtos.PasswordChangeRequest;
 import com.store.server.protocol.dto.Dtos.RestockRequest;
@@ -25,6 +31,7 @@ import java.io.BufferedWriter;
 import java.io.IOException;
 import java.io.InputStreamReader;
 import java.io.OutputStreamWriter;
+import java.net.InetAddress;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
@@ -70,6 +77,18 @@ class ServerIntegrationTest {
         TestClient c = new TestClient(port);
         clients.add(c);
         return c;
+    }
+
+    /** Logged in and ready to chat, like the client application right after login. */
+    private TestClient readyToChat(String username, int port) throws Exception {
+        TestClient c = loggedIn(username);
+        ok(c.call(RequestType.CHAT_ONLINE, new ChatOnlineRequest(port)));
+        return c;
+    }
+
+    private static JsonObject ok(JsonObject response) {
+        assertEquals("OK", response.get("status").getAsString(), response.toString());
+        return response;
     }
 
     private TestClient loggedIn(String username) throws Exception {
@@ -135,17 +154,51 @@ class ServerIntegrationTest {
 
     @Test
     void queuedChatRequestIsDeliveredWhenTargetLogsIn() throws Exception {
-        TestClient tlv = loggedIn("tlv.cashier");
+        TestClient tlv = readyToChat("tlv.cashier", 41_001);
         JsonObject queued = tlv.call(RequestType.CHAT_REQUEST, new ChatTargetRequest("HFA"));
         assertEquals("QUEUED", queued.getAsJsonObject("payload").get("status").getAsString());
 
-        TestClient hfa = loggedIn("hfa.sales");
+        TestClient hfa = readyToChat("hfa.sales", 41_002);
         JsonObject offer = hfa.awaitEvent(EventType.CHAT_PENDING_REQUEST);
         String requestId = offer.getAsJsonObject("payload").get("requestId").getAsString();
 
-        JsonObject accepted = hfa.call(RequestType.CHAT_ACCEPT, new ChatRequestIdRequest(requestId));
-        assertEquals("OK", accepted.get("status").getAsString(), accepted.toString());
-        assertNotNull(tlv.awaitEvent(EventType.CHAT_STARTED));
+        ok(hfa.call(RequestType.CHAT_ACCEPT, new ChatRequestIdRequest(requestId)));
+
+        JsonObject peer = tlv.awaitEvent(EventType.CHAT_STARTED).getAsJsonObject("payload")
+                .getAsJsonArray("peers").get(0).getAsJsonObject();
+        assertEquals("hfa.sales", peer.get("username").getAsString());
+        assertEquals(41_002, peer.get("port").getAsInt());
+        assertTrue(InetAddress.getByName(peer.get("host").getAsString()).isLoopbackAddress(),
+                "the address is the one the server sees");
+    }
+
+    @Test
+    void theServerHasNoRouteForChatMessages() throws Exception {
+        TestClient c = readyToChat("tlv.cashier", 41_001);
+        assertEquals("BAD_REQUEST", errorCode(c.rawCall("{\"requestId\":\"x\",\"type\":\"CHAT_SEND\","
+                + "\"payload\":{\"sessionId\":\"CHAT-00000000\",\"text\":\"hi\"}}", "x")));
+        assertEquals("BAD_REQUEST", errorCode(c.call(RequestType.CHAT_ONLINE, new ChatOnlineRequest(70_000))));
+    }
+
+    @Test
+    void aChatSavedByTheLeaverCanBeReadByTheAdmin() throws Exception {
+        TestClient hfa = readyToChat("hfa.sales", 41_002);
+        TestClient tlv = readyToChat("tlv.cashier", 41_001);
+        String sessionId = ok(tlv.call(RequestType.CHAT_REQUEST, new ChatTargetRequest("HFA")))
+                .getAsJsonObject("payload").get("sessionId").getAsString();
+
+        ok(tlv.call(RequestType.CHAT_LEAVE, new ChatLeaveRequest(sessionId, 2, List.of(
+                new ChatMessage("tlv.cashier", "Do you have SH-002?", 1_700_000_000_000L),
+                new ChatMessage("hfa.sales", "Yes, three left", 1_700_000_001_000L)))));
+        hfa.awaitEvent(EventType.CHAT_ENDED);
+
+        TestClient admin = connect();
+        ok(admin.call(RequestType.LOGIN, new LoginRequest("admin", DataSeeder.ADMIN_PASSWORD)));
+        String text = ok(admin.call(RequestType.CHAT_TRANSCRIPT_GET, new ChatSessionRequest(sessionId)))
+                .getAsJsonObject("payload").get("text").getAsString();
+        assertTrue(text.contains("hfa.sales: Yes, three left"), text);
+        JsonObject log = ok(admin.call(RequestType.LOG_LIST, new LogQueryRequest(ActionType.CHAT_ENDED, null, null, 1)));
+        assertTrue(log.toString().contains("messages=2 transcriptSaved=true"), log.toString());
     }
 
     @Test
@@ -171,6 +224,7 @@ class ServerIntegrationTest {
 
         ok(c.call(RequestType.PASSWORD_CHANGE, new PasswordChangeRequest(DataSeeder.STAFF_PASSWORD, "Fresh1234")));
         ok(c.call(RequestType.INVENTORY_LIST, null));
+        ok(c.call(RequestType.CHAT_ONLINE, new ChatOnlineRequest(41_001)));
     }
 
     @Test
@@ -198,11 +252,6 @@ class ServerIntegrationTest {
     private void expirePassword(String username) {
         context.employees().findByUsername(username).orElseThrow()
                 .setPasswordChangedAt(System.currentTimeMillis() - 365L * 86_400_000);
-    }
-
-    private static JsonObject ok(JsonObject response) {
-        assertEquals("OK", response.get("status").getAsString(), response.toString());
-        return response;
     }
 
     private static String errorCode(JsonObject response) {

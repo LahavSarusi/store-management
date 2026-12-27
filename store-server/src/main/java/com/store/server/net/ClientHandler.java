@@ -13,8 +13,6 @@ import java.io.IOException;
 import java.io.InputStreamReader;
 import java.io.OutputStreamWriter;
 import java.net.Socket;
-import java.util.ArrayList;
-import java.util.List;
 import java.util.Optional;
 import java.util.logging.Level;
 import java.util.logging.Logger;
@@ -37,8 +35,6 @@ public final class ClientHandler implements Runnable, ClientConnection {
     private final Runnable onClosed;
     private final BufferedWriter out;
     private final Object writeLock = new Object();
-    /** Work to run after the current response is written (only touched by this handler's thread). */
-    private final List<Runnable> afterResponse = new ArrayList<>();
     private volatile Employee employee;
 
     public ClientHandler(Socket socket, RequestDispatcher dispatcher, SessionManager sessions,
@@ -62,7 +58,6 @@ public final class ClientHandler implements Runnable, ClientConnection {
                     continue;
                 }
                 send(handleLine(line));
-                runAfterResponse();
             }
         } catch (IOException e) {
             LOG.fine(() -> "Connection " + remote + " lost: " + e.getMessage());
@@ -101,17 +96,12 @@ public final class ClientHandler implements Runnable, ClientConnection {
         }
     }
 
-    /**
-     * Binds this connection to {@code e}. Fails if the user is already logged in elsewhere.
-     * Presence (chat availability, pending-request notifications) starts after the LOGIN response is sent,
-     * so the client always sees its login result first.
-     */
+    /** Binds this connection to {@code e}. Fails if the user is already logged in elsewhere. */
     public boolean login(Employee e) {
         if (employee != null || !sessions.register(e.getUsername(), this)) {
             return false;
         }
         employee = e;
-        afterResponse.add(() -> lifecycle.onLogin(e));
         return true;
     }
 
@@ -128,12 +118,6 @@ public final class ClientHandler implements Runnable, ClientConnection {
         employee = null;
         sessions.unregister(e.getUsername(), this);
         lifecycle.onLogout(e, reason);
-    }
-
-    private void runAfterResponse() {
-        List<Runnable> tasks = List.copyOf(afterResponse);
-        afterResponse.clear();
-        tasks.forEach(Runnable::run);
     }
 
     @Override

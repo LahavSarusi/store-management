@@ -28,7 +28,7 @@ public class AuthorizationService {
         require(Permission.QUOTE_SALE, SALE_QUOTE);
         require(Permission.SELL, SALE_CREATE);
         require(Permission.VIEW_REPORTS, REPORT_SALES, REPORT_EXPORT);
-        require(Permission.CHAT, CHAT_REQUEST, CHAT_ACCEPT, CHAT_DECLINE, CHAT_SEND, CHAT_LEAVE);
+        require(Permission.CHAT, CHAT_ONLINE, CHAT_REQUEST, CHAT_ACCEPT, CHAT_DECLINE, CHAT_LEAVE);
         require(Permission.SUPERVISE_CHAT, CHAT_JOIN, CHAT_LIST_ACTIVE);
         require(Permission.VIEW_LOGS, LOG_LIST, CHAT_TRANSCRIPT_LIST, CHAT_TRANSCRIPT_GET);
     }

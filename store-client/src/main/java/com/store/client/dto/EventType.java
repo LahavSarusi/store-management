@@ -7,9 +7,14 @@ public enum EventType {
     /** Global scope: a customer was created, edited or upgraded. */
     CUSTOMER_UPDATED,
     CHAT_STARTED,
-    CHAT_MESSAGE,
-    /** A queued chat request is offered to this user. */
+    /** Someone tried to reach this user's branch; the attempt is reserved for this user to call back. */
     CHAT_PENDING_REQUEST,
+    /** Sent when this user becomes free: other attempts to reach the branch in the meantime. */
+    CHAT_MISSED_REQUESTS,
+    /** The attempts still waiting for a call back from this user's branch changed. */
+    CHAT_WAITING_LIST,
+    /** Who can chat, and who of them is busy, changed. */
+    CHAT_PRESENCE,
     CHAT_PARTICIPANT_JOINED,
     CHAT_PARTICIPANT_LEFT,
     CHAT_ENDED,

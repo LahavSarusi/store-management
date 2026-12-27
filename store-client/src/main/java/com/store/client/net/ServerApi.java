@@ -4,9 +4,9 @@ import com.google.gson.reflect.TypeToken;
 import com.store.client.dto.Dtos.Branch;
 import com.store.client.dto.Dtos.ChatLeaveRequest;
 import com.store.client.dto.Dtos.ChatMessage;
+import com.store.client.dto.Dtos.ChatOnlineRequest;
 import com.store.client.dto.Dtos.ChatRequestIdRequest;
 import com.store.client.dto.Dtos.ChatRequestResult;
-import com.store.client.dto.Dtos.ChatSendRequest;
 import com.store.client.dto.Dtos.ChatSessionRef;
 import com.store.client.dto.Dtos.ChatSessionRequest;
 import com.store.client.dto.Dtos.ChatSummary;
@@ -139,7 +139,12 @@ public final class ServerApi {
         return call(RequestType.REPORT_EXPORT, request, ReportExport.class);
     }
 
-    // ---------------------------------------------------------------- chat
+    // ---------------------------------------------------------------- chat (set-up only; see peer.PeerChat for messages)
+    /** Tells the server this user can chat, and on which port other clients can connect to this one. */
+    public CompletableFuture<Void> chatOnline(int port) {
+        return call(RequestType.CHAT_ONLINE, new ChatOnlineRequest(port), null);
+    }
+
     public CompletableFuture<ChatRequestResult> requestChat(String targetBranchId) {
         return call(RequestType.CHAT_REQUEST, new ChatTargetRequest(targetBranchId), ChatRequestResult.class);
     }
@@ -152,16 +157,13 @@ public final class ServerApi {
         return call(RequestType.CHAT_DECLINE, new ChatRequestIdRequest(requestId), null);
     }
 
-    public CompletableFuture<ChatMessage> sendChat(String sessionId, String text) {
-        return call(RequestType.CHAT_SEND, new ChatSendRequest(sessionId, text), ChatMessage.class);
-    }
-
     public CompletableFuture<Void> joinChat(String sessionId) {
         return call(RequestType.CHAT_JOIN, new ChatSessionRequest(sessionId), null);
     }
 
-    public CompletableFuture<Void> leaveChat(String sessionId, boolean saveTranscript) {
-        return call(RequestType.CHAT_LEAVE, new ChatLeaveRequest(sessionId, saveTranscript), null);
+    /** @param transcript the conversation to save on the server, or null to leave without saving it */
+    public CompletableFuture<Void> leaveChat(String sessionId, int messageCount, List<ChatMessage> transcript) {
+        return call(RequestType.CHAT_LEAVE, new ChatLeaveRequest(sessionId, messageCount, transcript), null);
     }
 
     public CompletableFuture<List<ChatSummary>> activeChats() {

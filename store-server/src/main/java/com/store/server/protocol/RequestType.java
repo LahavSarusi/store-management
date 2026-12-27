@@ -17,8 +17,8 @@ public enum RequestType {
     SALE_QUOTE, SALE_CREATE,
     // Reports
     REPORT_SALES, REPORT_EXPORT,
-    // Chat
-    CHAT_REQUEST, CHAT_ACCEPT, CHAT_DECLINE, CHAT_SEND, CHAT_JOIN, CHAT_LEAVE, CHAT_LIST_ACTIVE,
+    // Chat set-up; the messages themselves go directly between the clients
+    CHAT_ONLINE, CHAT_REQUEST, CHAT_ACCEPT, CHAT_DECLINE, CHAT_JOIN, CHAT_LEAVE, CHAT_LIST_ACTIVE,
     // Logs (admin)
     LOG_LIST, CHAT_TRANSCRIPT_LIST, CHAT_TRANSCRIPT_GET
 }

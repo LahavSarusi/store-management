@@ -109,11 +109,6 @@ public final class ServerContext implements SessionLifecycle, AutoCloseable {
     // ---------------------------------------------------------------- SessionLifecycle
 
     @Override
-    public void onLogin(Employee employee) {
-        chat.onLogin(employee);
-    }
-
-    @Override
     public void onLogout(Employee employee, String reason) {
         chat.onDisconnect(employee);
         logger.log(ActionType.LOGOUT, employee.getUsername(), reason);

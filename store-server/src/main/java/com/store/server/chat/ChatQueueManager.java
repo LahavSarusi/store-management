@@ -10,41 +10,60 @@ import com.store.server.protocol.DomainException;
 import com.store.server.protocol.ErrorCode;
 import com.store.server.protocol.EventType;
 import com.store.server.protocol.ServerEvent;
+import com.store.server.protocol.dto.Dtos.ChatEnded;
+import com.store.server.protocol.dto.Dtos.ChatParticipant;
+import com.store.server.protocol.dto.Dtos.ChatPeer;
+import com.store.server.protocol.dto.Dtos.ChatPending;
+import com.store.server.protocol.dto.Dtos.ChatPresence;
+import com.store.server.protocol.dto.Dtos.ChatStarted;
+import com.store.server.protocol.dto.Dtos.ChatWaitingList;
+import com.store.server.protocol.dto.Dtos.EmployeePresence;
+import com.store.server.protocol.dto.Dtos.WaitingRequest;
 
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.Deque;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
+import java.util.TreeMap;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.stream.Stream;
 
 /**
- * Queue and call reception for inter-branch 1-on-1 chats.
+ * Queue and call reception for inter-branch chats. The server pairs employees, keeps the queue and knows who is
+ * busy; the conversation itself runs directly between the clients and never passes through here.
  *
  * <p>Patterns:
  * <ul>
  *   <li><b>Observer</b> - every transition to {@link AvailabilityStatus#AVAILABLE} notifies the registered
- *       {@link AvailabilityListener}s; this manager is itself a listener and uses the callback to hand the next
- *       queued request to the employee who just became free.</li>
+ *       {@link AvailabilityListener}s; this manager is itself a listener and uses the callback to tell the employee
+ *       who just became free about the attempts to reach them.</li>
  *   <li><b>Command</b> - a {@link ChatRequest} captures "connect X with someone in branch B"; it is queued
- *       (and persisted) when nobody is free and executed later when a target employee accepts.</li>
- *   <li><b>Mediator</b> - {@link ChatSession} routes all messages between participants.</li>
+ *       (and persisted) when nobody is free and executed later when a target employee calls back.</li>
+ *   <li><b>Mediator</b> - {@link ChatSession} introduces the participants to each other: the server hands each one
+ *       the address and the pair's secret, so clients need no knowledge of one another beforehand.</li>
  *   <li><b>State</b> - {@link AvailabilityStatus} per online employee.</li>
  * </ul>
  *
  * <p>Flow: CHAT_REQUEST -> free employee in target branch? start session : enqueue (FIFO per branch) + persist.
- * When an employee of that branch becomes available they receive CHAT_PENDING_REQUEST; CHAT_ACCEPT starts the
- * session. A shift manager can CHAT_JOIN any active session.
+ * When an employee of that branch becomes free, the oldest request that can be served is reserved for them
+ * (CHAT_PENDING_REQUEST) and they are told about the other attempts (CHAT_MISSED_REQUESTS). CHAT_ACCEPT is the
+ * call-back: it starts the session. A shift manager can CHAT_JOIN any active session.
  *
  * <p>Thread-safety: all state is guarded by {@code this}. Operations are short and outbound sends only append
  * to a buffered socket writer, which is acceptable at store-network scale.
  */
 public final class ChatQueueManager implements AvailabilityListener {
 
-    private final Map<String, Employee> online = new HashMap<>();
+    /** Employees ready to chat, by username; sorted so that lists sent to clients are stable. */
+    private final Map<String, Employee> online = new TreeMap<>();
+    private final Map<String, PeerEndpoint> endpoints = new HashMap<>();
     private final Map<String, AvailabilityStatus> status = new HashMap<>();
     /** Waiting requests per target branch, oldest first. */
     private final Map<String, Deque<ChatRequest>> queueByBranch = new HashMap<>();
@@ -52,7 +71,12 @@ public final class ChatQueueManager implements AvailabilityListener {
     private final Map<String, ChatRequest> offered = new HashMap<>();
     /** requestId -> username the request was offered to. */
     private final Map<String, String> offeredTo = new HashMap<>();
+    /** requestId -> employees already alerted about it, so nobody is alerted twice about the same attempt. */
+    private final Map<String, Set<String>> alerted = new HashMap<>();
     private final Map<String, ChatSession> sessions = new HashMap<>();
+    /** The last lists each user was sent, to push only real changes. */
+    private final Map<String, ChatPresence> sentPresence = new HashMap<>();
+    private final Map<String, ChatWaitingList> sentWaiting = new HashMap<>();
     private final List<AvailabilityListener> listeners = new CopyOnWriteArrayList<>();
 
     private final EventBus bus;
@@ -81,13 +105,13 @@ public final class ChatQueueManager implements AvailabilityListener {
         if (targetBranchId == null || targetBranchId.equals(requester.getBranchId())) {
             throw new DomainException(ErrorCode.BAD_REQUEST, "Chat must be with another branch");
         }
-        if (status.get(user) == AvailabilityStatus.IN_CHAT) {
-            throw new DomainException(ErrorCode.CONFLICT, "You are already in a chat");
-        }
+        requireFree(requester);
 
         Optional<Employee> target = findAvailable(targetBranchId);
         if (target.isPresent()) {
-            return ChatRequestResult.connected(startSession(requester, target.get()).id());
+            ChatSession s = startSession(requester, target.get());
+            publish();
+            return ChatRequestResult.connected(s.id());
         }
 
         // Already waiting, and currently offered to an employee of that branch - don't queue twice.
@@ -108,29 +132,46 @@ public final class ChatQueueManager implements AvailabilityListener {
         queue.addLast(request);
         pendingDao.save(request);
         logger.log(ActionType.CHAT_QUEUED, user, "request=" + request.id() + " targetBranch=" + targetBranchId);
+        publish();
         return ChatRequestResult.queued(request.id(), queue.size());
     }
 
-    /** Executes a pending request that was offered to {@code acceptor} via CHAT_PENDING_REQUEST. */
+    /**
+     * Calls back the author of a waiting request: one that was offered to {@code acceptor}, or any other request
+     * waiting in their branch that no colleague is being offered. When the requester cannot talk right now the
+     * request stays saved, and is offered again once they are free.
+     */
     public synchronized ChatSession accept(Employee acceptor, String requestId) {
-        ChatRequest request = offered.get(requestId);
-        if (request == null || !acceptor.getUsername().equals(offeredTo.get(requestId))) {
-            throw new DomainException(ErrorCode.NOT_FOUND, "Chat request is no longer pending");
+        requireFree(acceptor);
+        String holder = offeredTo.get(requestId);
+        boolean mine = acceptor.getUsername().equals(holder);
+        ChatRequest request = mine ? offered.get(requestId) : queueFor(acceptor.getBranchId()).stream()
+                .filter(r -> r.id().equals(requestId)).findFirst().orElse(null);
+        if (request == null) {
+            boolean colleagueHasIt = holder != null
+                    && acceptor.getBranchId().equals(offered.get(requestId).targetBranchId());
+            throw colleagueHasIt
+                    ? new DomainException(ErrorCode.CONFLICT, "This request is being offered to " + holder)
+                    : new DomainException(ErrorCode.NOT_FOUND, "Chat request is no longer pending");
         }
-        withdrawOffer(requestId);
-        if (status.get(acceptor.getUsername()) != AvailabilityStatus.AVAILABLE) {
-            queueFor(request.targetBranchId()).addFirst(request);
-            throw new DomainException(ErrorCode.CONFLICT, "You are already in a chat");
+
+        String requesterName = request.requesterUsername();
+        AvailabilityStatus requesterStatus = statusOf(requesterName);
+        if (requesterStatus != AvailabilityStatus.AVAILABLE) {
+            if (mine) {
+                withdrawOffer(requestId);
+                queueFor(request.targetBranchId()).addFirst(request);
+                offerNext(acceptor);   // meanwhile the acceptor can take the next request that can be served
+                publish();
+            }
+            throw new DomainException(ErrorCode.CONFLICT, requesterName
+                    + (requesterStatus == AvailabilityStatus.IN_CHAT ? " is in another chat" : " is offline")
+                    + " right now. The request is kept, and your branch is alerted when they are free.");
         }
-        Employee requester = online.get(request.requesterUsername());
-        if (requester == null || status.get(requester.getUsername()) != AvailabilityStatus.AVAILABLE) {
-            // Keep the request at its place; it is offered again once the requester is free (see onAvailable).
-            queueFor(request.targetBranchId()).addFirst(request);
-            offerNext(acceptor);   // meanwhile the acceptor can take the next request that can be served
-            throw new DomainException(ErrorCode.CONFLICT, "The requester is not available right now");
-        }
-        pendingDao.delete(request.id());
-        return startSession(requester, acceptor);
+        remove(request);
+        ChatSession s = startSession(online.get(requesterName), acceptor);
+        publish();
+        return s;
     }
 
     /** Declines an offered request; it goes back to the front of the queue and is offered to a colleague. */
@@ -141,81 +182,78 @@ public final class ChatQueueManager implements AvailabilityListener {
         }
         withdrawOffer(requestId);
         queueFor(request.targetBranchId()).addFirst(request);
-        online.values().stream()
-                .filter(x -> !x.getUsername().equals(e.getUsername()))
-                .filter(x -> request.targetBranchId().equals(x.getBranchId()))
-                .filter(x -> status.get(x.getUsername()) == AvailabilityStatus.AVAILABLE)
-                .map(Employee::getUsername)
-                .toList()
-                .forEach(this::onAvailable);
+        offerToBranch(request.targetBranchId(), e.getUsername());
+        publish();
     }
 
-    /** A shift manager joins an existing chat as a third participant. */
+    /** A shift manager joins an existing chat as a third participant and connects to everyone in it. */
     public synchronized void join(Employee manager, String sessionId) {
+        String user = manager.getUsername();
         if (!manager.getRole().has(Permission.SUPERVISE_CHAT)) {
             throw new DomainException(ErrorCode.FORBIDDEN, "Only shift managers can join a chat");
         }
         ChatSession s = requireSession(sessionId);
-        if (s.hasParticipant(manager.getUsername())) {
+        if (s.hasParticipant(user)) {
             throw new DomainException(ErrorCode.CONFLICT, "Already in this chat");
         }
-        if (status.get(manager.getUsername()) == AvailabilityStatus.IN_CHAT) {
-            throw new DomainException(ErrorCode.CONFLICT, "Leave your current chat first");
+        requireFree(manager);
+        List<String> existing = s.participants();
+        s.addParticipant(user);
+        setStatus(user, AvailabilityStatus.IN_CHAT);
+        releaseOffersTo(user);
+        logger.log(ActionType.CHAT_JOINED, user, "session=" + sessionId);
+
+        for (String other : existing) {
+            send(other, EventType.CHAT_PARTICIPANT_JOINED, new ChatParticipant(sessionId, user, s.participants(),
+                    List.of(peer(s, other, user, false))));
         }
-        s.addParticipant(manager.getUsername());
-        setStatus(manager.getUsername(), AvailabilityStatus.IN_CHAT);
-        requeueOffersTo(manager.getUsername());
-        logger.log(ActionType.CHAT_JOINED, manager.getUsername(), "session=" + sessionId);
-        broadcast(s, EventType.CHAT_PARTICIPANT_JOINED,
-                Map.of("sessionId", sessionId, "user", manager.getUsername(), "participants", s.participants()));
+        send(user, EventType.CHAT_PARTICIPANT_JOINED, new ChatParticipant(sessionId, user, s.participants(),
+                existing.stream().map(other -> peer(s, user, other, true)).toList()));
+        publish();
     }
 
-    public synchronized ChatMessage sendMessage(Employee from, String sessionId, String text) {
+    /**
+     * Leaves a chat; the chat ends when fewer than two participants remain.
+     * @param messageCount how many messages the leaver saw
+     * @param transcript   the leaver's copy of the conversation when they chose to save it, otherwise null
+     */
+    public synchronized void leave(Employee e, String sessionId, int messageCount, List<ChatMessage> transcript) {
         ChatSession s = requireSession(sessionId);
-        if (!s.hasParticipant(from.getUsername())) {
+        String user = e.getUsername();
+        if (!s.hasParticipant(user)) {
             throw new DomainException(ErrorCode.FORBIDDEN, "You are not in this chat");
         }
-        if (text == null || text.isBlank()) {
-            throw new DomainException(ErrorCode.BAD_REQUEST, "Message is empty");
-        }
-        ChatMessage m = s.append(from.getUsername(), text.strip());
-        broadcast(s, EventType.CHAT_MESSAGE, m);
-        return m;
-    }
-
-    /** Leaves a chat; the chat ends when fewer than two participants remain. */
-    public synchronized void leave(Employee e, String sessionId, boolean saveTranscript) {
-        ChatSession s = requireSession(sessionId);
-        if (!s.hasParticipant(e.getUsername())) {
-            throw new DomainException(ErrorCode.FORBIDDEN, "You are not in this chat");
-        }
-        s.removeParticipant(e.getUsername());
-        if (s.participantCount() < 2) {
-            endSession(s, saveTranscript);
-        } else {
-            broadcast(s, EventType.CHAT_PARTICIPANT_LEFT,
-                    Map.of("sessionId", sessionId, "user", e.getUsername(), "participants", s.participants()));
-        }
-        setStatus(e.getUsername(), AvailabilityStatus.AVAILABLE);   // may trigger a pending-request offer
+        s.report(user, messageCount, transcript);
+        removeFromSession(s, user, true);
+        setStatus(user, AvailabilityStatus.AVAILABLE);   // may trigger a pending-request offer
+        publish();
     }
 
     public synchronized List<ChatSummary> listActive() {
         List<ChatSummary> result = new ArrayList<>();
         for (ChatSession s : sessions.values()) {
-            result.add(new ChatSummary(s.id(), s.participants(), s.startedAt(), s.messageCount()));
+            result.add(new ChatSummary(s.id(), s.participants(), s.startedAt()));
         }
+        result.sort(Comparator.comparingLong(ChatSummary::startedAt));
         return result;
     }
 
     // ------------------------------------------------------------------ presence
 
-    /** Called after a successful login (after the LOGIN response was sent). */
-    public synchronized void onLogin(Employee e) {
+    /**
+     * The employee's client is ready to take direct chat connections at {@code endpoint}: from now on they count
+     * as free, are offered waiting requests and see who else is free or busy.
+     */
+    public synchronized void goOnline(Employee e, PeerEndpoint endpoint) {
         if (!e.getRole().has(Permission.CHAT)) {
             return;   // e.g. admins do not take chats
         }
-        online.put(e.getUsername(), e);
-        setStatus(e.getUsername(), AvailabilityStatus.AVAILABLE);
+        String user = e.getUsername();
+        endpoints.put(user, endpoint);
+        if (online.put(user, e) == null) {
+            setStatus(user, AvailabilityStatus.AVAILABLE);
+        }
+        publish();
     }
 
     /** Called on logout or dropped connection. Pending requests made by this user stay queued. */
@@ -224,13 +262,17 @@ public final class ChatQueueManager implements AvailabilityListener {
         if (online.remove(user) == null) {
             return;
         }
+        endpoints.remove(user);
+        sentPresence.remove(user);
+        sentWaiting.remove(user);
+        status.put(user, AvailabilityStatus.OFFLINE);
         for (ChatSession s : List.copyOf(sessions.values())) {
             if (s.hasParticipant(user)) {
-                leave(e, s.id(), false);
+                removeFromSession(s, user, false);
             }
         }
-        requeueOffersTo(user);
-        status.put(user, AvailabilityStatus.OFFLINE);
+        releaseOffersTo(user);
+        publish();
     }
 
     public synchronized AvailabilityStatus statusOf(String username) {
@@ -241,8 +283,9 @@ public final class ChatQueueManager implements AvailabilityListener {
 
     /**
      * Called whenever {@code username} becomes free. Two things can now move forward:
-     * the oldest servable request waiting for this employee's branch is offered to them, and requests this
-     * user made earlier (skipped while they were offline or busy) are offered to free employees of the target branch.
+     * they are told who tried to reach their branch (the oldest servable request is reserved for them), and
+     * requests this user made earlier (skipped while they were offline or busy) are offered to free employees
+     * of the target branch.
      */
     @Override
     public synchronized void onAvailable(String username) {
@@ -251,18 +294,14 @@ public final class ChatQueueManager implements AvailabilityListener {
             return;
         }
         offerNext(e);
+        alertAboutMissedRequests(e);
         List<String> targets = new ArrayList<>();
         queueByBranch.forEach((branchId, queue) -> {
             if (queue.stream().anyMatch(r -> r.requesterUsername().equals(username))) {
                 targets.add(branchId);
             }
         });
-        for (String branchId : targets) {
-            List<Employee> free = online.values().stream()
-                    .filter(x -> branchId.equals(x.getBranchId()))
-                    .toList();
-            free.forEach(this::offerNext);
-        }
+        targets.forEach(branchId -> offerToBranch(branchId, null));
     }
 
     /**
@@ -278,19 +317,37 @@ public final class ChatQueueManager implements AvailabilityListener {
         Iterator<ChatRequest> it = queueFor(e.getBranchId()).iterator();
         while (it.hasNext()) {
             ChatRequest next = it.next();
-            if (status.get(next.requesterUsername()) != AvailabilityStatus.AVAILABLE
-                    || !online.containsKey(next.requesterUsername())) {
+            if (statusOf(next.requesterUsername()) != AvailabilityStatus.AVAILABLE) {
                 continue;
             }
             it.remove();
             offered.put(next.id(), next);
             offeredTo.put(next.id(), username);
-            bus.toUser(username, ServerEvent.of(EventType.CHAT_PENDING_REQUEST, Map.of(
-                    "requestId", next.id(),
-                    "from", next.requesterUsername(),
-                    "fromBranch", next.requesterBranchId(),
-                    "requestedAt", next.createdAt())));
+            markAlerted(next, username);
+            send(username, EventType.CHAT_PENDING_REQUEST, new ChatPending(
+                    next.id(), next.requesterUsername(), next.requesterBranchId(), next.createdAt()));
             return;
+        }
+    }
+
+    /** Offers waiting requests to every free employee of a branch, except {@code excluded} (may be null). */
+    private void offerToBranch(String branchId, String excluded) {
+        List.copyOf(online.values()).stream()
+                .filter(x -> branchId.equals(x.getBranchId()) && !x.getUsername().equals(excluded))
+                .forEach(this::offerNext);
+    }
+
+    /**
+     * Tells an employee who just became free about every attempt that is not reserved for them: the requester has
+     * left or is busy by now, or others are first in line. Each attempt is announced to an employee only once.
+     */
+    private void alertAboutMissedRequests(Employee e) {
+        List<WaitingRequest> missed = queueFor(e.getBranchId()).stream()
+                .filter(r -> markAlerted(r, e.getUsername()))
+                .map(this::describe)
+                .toList();
+        if (!missed.isEmpty()) {
+            send(e.getUsername(), EventType.CHAT_MISSED_REQUESTS, new ChatWaitingList(missed));
         }
     }
 
@@ -311,40 +368,72 @@ public final class ChatQueueManager implements AvailabilityListener {
                 .findFirst();
     }
 
+    /** The requester opens the direct connection; the target waits for it. */
     private ChatSession startSession(Employee requester, Employee target) {
-        ChatSession s = ChatSession.create(requester.getUsername(), target.getUsername());
+        String from = requester.getUsername();
+        String to = target.getUsername();
+        ChatSession s = ChatSession.create(from, to);
         sessions.put(s.id(), s);
-        for (String user : s.participants()) {
-            setStatus(user, AvailabilityStatus.IN_CHAT);
-            requeueOffersTo(user);
-        }
-        logger.log(ActionType.CHAT_STARTED, requester.getUsername(),
-                "session=" + s.id() + " with=" + target.getUsername()
-                        + " branches=" + requester.getBranchId() + "->" + target.getBranchId());
-        broadcast(s, EventType.CHAT_STARTED, Map.of("sessionId", s.id(), "participants", s.participants()));
+        setStatus(from, AvailabilityStatus.IN_CHAT);
+        setStatus(to, AvailabilityStatus.IN_CHAT);
+        // They are talking now, so an earlier attempt between the two sides has been answered.
+        dropAnsweredRequests(requester, target);
+        dropAnsweredRequests(target, requester);
+        releaseOffersTo(from);
+        releaseOffersTo(to);
+        logger.log(ActionType.CHAT_STARTED, from, "session=" + s.id() + " with=" + to
+                + " branches=" + requester.getBranchId() + "->" + target.getBranchId());
+        send(from, EventType.CHAT_STARTED, new ChatStarted(s.id(), s.participants(), List.of(peer(s, from, to, true))));
+        send(to, EventType.CHAT_STARTED, new ChatStarted(s.id(), s.participants(), List.of(peer(s, to, from, false))));
         return s;
     }
 
-    private void endSession(ChatSession s, boolean saveTranscript) {
+    /** What {@code viewer} needs to reach {@code other}; {@code connect} says which side opens the connection. */
+    private ChatPeer peer(ChatSession s, String viewer, String other, boolean connect) {
+        PeerEndpoint at = endpoints.get(other);
+        return new ChatPeer(other, at.host(), at.port(), s.linkKey(viewer, other), connect);
+    }
+
+    /** @param reported false when the user's connection dropped, so nobody reported how many messages there were */
+    private void removeFromSession(ChatSession s, String user, boolean reported) {
+        s.removeParticipant(user);
+        if (s.participantCount() >= 2) {
+            ChatParticipant left = new ChatParticipant(s.id(), user, s.participants(), List.of());
+            s.participants().forEach(u -> send(u, EventType.CHAT_PARTICIPANT_LEFT, left));
+            return;
+        }
         sessions.remove(s.id());
-        broadcast(s, EventType.CHAT_ENDED, Map.of("sessionId", s.id()));
-        logger.logChat(s.metadata(), saveTranscript ? s.transcript() : null);
-        for (String user : s.participants()) {
-            s.removeParticipant(user);
-            setStatus(user, AvailabilityStatus.AVAILABLE);
+        logger.logChat(s.metadata(reported), s.savedTranscript());
+        for (String last : s.participants()) {
+            send(last, EventType.CHAT_ENDED, new ChatEnded(s.id()));
+            s.removeParticipant(last);
+            setStatus(last, AvailabilityStatus.AVAILABLE);
         }
     }
 
-    /** Puts any request offered to {@code username} back at the front of its queue. */
-    private void requeueOffersTo(String username) {
-        Iterator<Map.Entry<String, String>> it = offeredTo.entrySet().iterator();
-        while (it.hasNext()) {
-            Map.Entry<String, String> entry = it.next();
-            if (entry.getValue().equals(username)) {
-                ChatRequest r = offered.remove(entry.getKey());
-                it.remove();
-                queueFor(r.targetBranchId()).addFirst(r);
-            }
+    private void dropAnsweredRequests(Employee requester, Employee answeredBy) {
+        Stream.concat(offered.values().stream(), queueFor(answeredBy.getBranchId()).stream())
+                .filter(r -> r.requesterUsername().equals(requester.getUsername()))
+                .filter(r -> r.targetBranchId().equals(answeredBy.getBranchId()))
+                .toList()
+                .forEach(r -> {
+                    String holder = offeredTo.get(r.id());
+                    remove(r);
+                    if (holder != null && online.containsKey(holder)) {
+                        offerNext(online.get(holder));   // free to be offered the next one
+                    }
+                });
+    }
+
+    /** Puts any request offered to {@code username} back at the front of its queue, for a free colleague. */
+    private void releaseOffersTo(String username) {
+        List<ChatRequest> released = offered.values().stream()
+                .filter(r -> username.equals(offeredTo.get(r.id())))
+                .toList();
+        for (ChatRequest r : released) {
+            withdrawOffer(r.id());
+            queueFor(r.targetBranchId()).addFirst(r);
+            offerToBranch(r.targetBranchId(), username);
         }
     }
 
@@ -353,13 +442,67 @@ public final class ChatQueueManager implements AvailabilityListener {
         offeredTo.remove(requestId);
     }
 
-    private void broadcast(ChatSession s, EventType type, Object payload) {
-        ServerEvent event = ServerEvent.of(type, payload);
-        s.participants().forEach(u -> bus.toUser(u, event));
+    /** Forgets a request that has been answered. */
+    private void remove(ChatRequest r) {
+        withdrawOffer(r.id());
+        queueFor(r.targetBranchId()).remove(r);
+        alerted.remove(r.id());
+        pendingDao.delete(r.id());
+    }
+
+    /** @return false when this employee was already told about the request */
+    private boolean markAlerted(ChatRequest r, String username) {
+        return alerted.computeIfAbsent(r.id(), k -> new HashSet<>()).add(username);
+    }
+
+    /** Pushes who is free or busy to everyone in the chat system, and each branch its waiting requests. */
+    private void publish() {
+        ChatPresence presence = new ChatPresence(online.values().stream()
+                .map(e -> new EmployeePresence(e.getUsername(), e.getFullName(), e.getBranchId(),
+                        statusOf(e.getUsername())))
+                .toList());
+        for (Employee e : online.values()) {
+            String user = e.getUsername();
+            if (!presence.equals(sentPresence.put(user, presence))) {
+                send(user, EventType.CHAT_PRESENCE, presence);
+            }
+            ChatWaitingList waiting = waitingFor(e.getBranchId());
+            if (!waiting.equals(sentWaiting.put(user, waiting))) {
+                send(user, EventType.CHAT_WAITING_LIST, waiting);
+            }
+        }
+    }
+
+    private ChatWaitingList waitingFor(String branchId) {
+        return new ChatWaitingList(Stream.concat(
+                        offered.values().stream().filter(r -> r.targetBranchId().equals(branchId)),
+                        queueFor(branchId).stream())
+                .sorted(Comparator.comparingLong(ChatRequest::createdAt).thenComparing(ChatRequest::id))
+                .map(this::describe)
+                .toList());
+    }
+
+    private WaitingRequest describe(ChatRequest r) {
+        return new WaitingRequest(r.id(), r.requesterUsername(), r.requesterBranchId(), r.createdAt(),
+                statusOf(r.requesterUsername()), offeredTo.get(r.id()));
+    }
+
+    private void send(String username, EventType type, Object payload) {
+        bus.toUser(username, ServerEvent.of(type, payload));
     }
 
     private Deque<ChatRequest> queueFor(String branchId) {
         return queueByBranch.computeIfAbsent(branchId, k -> new ArrayDeque<>());
+    }
+
+    private void requireFree(Employee e) {
+        AvailabilityStatus now = statusOf(e.getUsername());
+        if (now == AvailabilityStatus.IN_CHAT) {
+            throw new DomainException(ErrorCode.CONFLICT, "You are already in a chat. Leave it first.");
+        }
+        if (now == AvailabilityStatus.OFFLINE) {
+            throw new DomainException(ErrorCode.CONFLICT, "Your chat is not connected yet");
+        }
     }
 
     private ChatSession requireSession(String sessionId) {
